@@ -38,6 +38,10 @@ class train_loader1():
         self.current_s_posn = 0
         self.current_t_posn = 0
         self.state,self.action,_,_ = simulate()
+        delta = self.state[:, 1:] - self.state[:, :-1]               # (N, T, 4)
+        self.s_mean, self.s_std = self.state.mean((0, 1)), self.state.std((0, 1)) + 1e-8
+        self.a_std = self.action.std((0, 1)) + 1e-8
+        self.d_mean, self.d_std = delta.mean((0, 1)), delta.std((0, 1)) + 1e-8
     def next_batch(self):
         s = self.state[self.current_s_posn:self.current_s_posn+self.Bs , self.current_t_posn:self.current_t_posn+self.Bt*self.T , :].reshape(self.Bs*self.Bt,self.T,4)
         y = self.state[self.current_s_posn:self.current_s_posn+self.Bs , 1+self.current_t_posn:self.current_t_posn+self.Bt*self.T+1 , :].reshape(self.Bs*self.Bt,self.T,4)
@@ -48,7 +52,10 @@ class train_loader1():
             self.current_t_posn = 0
         if self.current_s_posn + self.Bs >= self.state.size(0):
             self.current_s_posn = 0
-        return s,a,y
+        y = ((y - s) - self.d_mean) / self.d_std     # normalized change
+        s = (s - self.s_mean) / self.s_std
+        a = a / self.a_std
+        return s, a, y
 
 @dataclass
 class Config:
@@ -74,8 +81,6 @@ class CasualSelfAttention(nn.Module):
         y = y.transpose(1,2).contiguous().view(B,T,C)
         y = self.c_proj(y)
         return y
-
-
 
 class MLP(nn.Module):
     def __init__(self, config):
@@ -128,28 +133,26 @@ class GPT(nn.Module):
             loss = F.mse_loss(pred, targets)
         return pred,loss
 @torch.no_grad()
-def rollout(model, s_ctx, a_all, H):
-    """
-    s_ctx: (B, K, 4)      real states s_t ... s_{t+K-1}
-    a_all: (B, K+H-1, 2)  actions a_t ... a_{t+K+H-2}
-    returns: (B, H, 4)    predicted s_{t+K} ... s_{t+K+H-1}
-    """
+def rollout(model, s_ctx, a_all, H, stats):
+    s_mean, s_std, a_std, d_mean, d_std = [t.to(s_ctx.device) for t in stats]
     model.eval()
     K = s_ctx.size(1)
-    s_win = s_ctx
+    s_win = s_ctx                                            # raw units
     preds = []
     for i in range(H):
-        a_win = a_all[:, i:i + K]                 # actions aligned with the current state window
-        pred, _ = model(s_win, a_win)             # (B, K, 4), output j predicts the state after s_win[:, j]
-        nxt = pred[:, -1]                         # prediction for the state after the last one
+        a_win = a_all[:, i:i + K]
+        pred, _ = model((s_win - s_mean) / s_std, a_win / a_std)
+        nxt = s_win[:, -1] + pred[:, -1] * d_std + d_mean    # undo delta normalization
         preds.append(nxt)
-        s_win = torch.cat([s_win[:, 1:], nxt[:, None]], dim=1)   # slide the window, using the model's own output
+        s_win = torch.cat([s_win[:, 1:], nxt[:, None]], dim=1)
     return torch.stack(preds, dim=1)
+
+
 
 max_lr = 6e-4
 min_lr = max_lr/10
 warmup_steps = 10
-max_steps = 1000
+max_steps = 10000
 def get_lr(step):
     if step <  warmup_steps:
         return max_lr * step / warmup_steps
@@ -184,15 +187,63 @@ for step in range(max_steps):
         print(f"step {step} loss is {loss.item()} time is {dt} tok per sec is {tok_sec} norm is {norm}")
     
 
-state, action, m, c = simulate(n_traj=200, seed=123)   # (200,301,4), (200,300,2)
+state, action, m, c = simulate(n_traj=200, seed=123)
 K, H, t0 = 8, 32, 50
 
 s_ctx = state[:, t0:t0 + K]
 a_all = action[:, t0:t0 + K + H - 1]
 truth = state[:, t0 + K:t0 + K + H]
 
-pred = rollout(model, s_ctx.to(device), a_all.to(device), H).cpu()
+stats = (train_loader.s_mean, train_loader.s_std, train_loader.a_std,
+         train_loader.d_mean, train_loader.d_std)
+pred = rollout(model, s_ctx.to(device), a_all.to(device), H, stats).cpu()
 
-err      = ((pred - truth) ** 2).mean(dim=(0, 2))                 # error at each horizon step
-baseline = ((s_ctx[:, -1:] - truth) ** 2).mean(dim=(0, 2))        # "nothing moves" baseline
+err      = ((pred - truth) ** 2).mean(dim=(0, 2))
+baseline = ((s_ctx[:, -1:] - truth) ** 2).mean(dim=(0, 2))
 print(err[[0, 4, 9, 19, 31]], baseline[[0, 4, 9, 19, 31]])
+
+
+import matplotlib.pyplot as plt
+
+H_plot, t0 = 64, 50                       # rollout length for the plot
+state, action, m, c = simulate(n_traj=200, seed=123)
+
+s_ctx = state[:, t0:t0 + K]
+a_all = action[:, t0:t0 + K + H_plot - 1]
+truth = state[:, t0 + K:t0 + K + H_plot]
+pred  = rollout(model, s_ctx.to(device), a_all.to(device), H_plot, stats).cpu()
+
+# pick two random trajectories with clearly different masses
+g = torch.Generator().manual_seed(1)
+while True:
+    i, j = torch.randint(0, 200, (2,), generator=g).tolist()
+    if abs(m[i].item() - m[j].item()) > 3:
+        break
+
+fig, axes = plt.subplots(2, 2, figsize=(11, 8))
+for row, idx in enumerate([i, j]):
+    ctx, tr, pr = s_ctx[idx], truth[idx], pred[idx]
+
+    # left: path in the x-y plane
+    ax = axes[row, 0]
+    ax.plot(ctx[:, 0], ctx[:, 1], 'k.-', label='context (real)')
+    ax.plot(tr[:, 0], tr[:, 1], 'g-', label='actual')
+    ax.plot(pr[:, 0], pr[:, 1], 'r--', label='predicted')
+    ax.set_title(f"mass {m[idx].item():.1f}, drag {c[idx].item():.2f}")
+    ax.set_xlabel('x'); ax.set_ylabel('y')
+    ax.set_aspect('equal', adjustable='datalim')
+    ax.legend()
+
+    # right: x and y against rollout step
+    ax = axes[row, 1]
+    steps = range(H_plot)
+    ax.plot(steps, tr[:, 0], 'g-',  label='x actual')
+    ax.plot(steps, pr[:, 0], 'g--', label='x predicted')
+    ax.plot(steps, tr[:, 1], 'b-',  label='y actual')
+    ax.plot(steps, pr[:, 1], 'b--', label='y predicted')
+    ax.set_xlabel('rollout step'); ax.set_ylabel('position')
+    ax.legend()
+
+plt.tight_layout()
+plt.savefig('rollout.png', dpi=150)
+plt.show()
