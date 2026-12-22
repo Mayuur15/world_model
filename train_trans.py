@@ -4,31 +4,11 @@ from dataclasses import dataclass
 from torch.nn import functional as F
 import math
 import time
+from datagen import simulate
 
 device = 'cpu'
 if torch.cuda.is_available():
     device = 'cuda'
-
-def simulate(n_traj=10000, T=300, dt=0.05, seed=0):
-    g = torch.Generator().manual_seed(seed)
-    m = torch.rand(n_traj, 1, generator=g) * 8.0 + 2.0     
-    c = torch.rand(n_traj, 1, generator=g) * 1.9 + 0.1     
-
-    state = torch.zeros(T + 1, n_traj, 4)                  
-    action = torch.zeros(T, n_traj, 2)                      
-
-    a = c / m
-    decay = torch.exp(-a * dt)
-    one_minus_decay = -torch.expm1(-a * dt)
-
-    for t in range(T):
-        F = (torch.rand(n_traj, 2, generator=g) * 2 - 1) * 10.0
-        x, v = state[t, :, :2], state[t, :, 2:]
-        v_inf = F / c
-        state[t + 1, :, :2] = x + v_inf * dt + (v - v_inf) / a * one_minus_decay
-        state[t + 1, :, 2:] = v_inf + (v - v_inf) * decay
-        action[t] = F
-    return state.transpose(0,1).contiguous(), action.transpose(0,1).contiguous(), m, c
 
 class train_loader1():
     def __init__(self,Bs,Bt,T):
@@ -52,7 +32,7 @@ class train_loader1():
             self.current_t_posn = 0
         if self.current_s_posn + self.Bs >= self.state.size(0):
             self.current_s_posn = 0
-        y = ((y - s) - self.d_mean) / self.d_std     # normalized change
+        y = ((y - s) - self.d_mean) / self.d_std     
         s = (s - self.s_mean) / self.s_std
         a = a / self.a_std
         return s, a, y
@@ -113,7 +93,7 @@ class GPT(nn.Module):
         self.config = config
         self.state_proj = nn.Linear(4, config.n_embd)
         self.action_proj = nn.Linear(2, config.n_embd)
-        self.time_emb = nn.Embedding(8, config.n_embd)
+        self.time_emb = nn.Embedding(20, config.n_embd)
         self.type_emb = nn.Embedding(2, config.n_embd)
         self.transformer = nn.Sequential(*[Block(config) for _ in range(config.n_layer)])
         self.ln_f = nn.LayerNorm(config.n_embd)
@@ -132,17 +112,33 @@ class GPT(nn.Module):
         if targets is not None:
             loss = F.mse_loss(pred, targets)
         return pred,loss
+
+class LSTMModel(nn.Module):
+    def __init__(self, hidden=168, layers=4):
+        super().__init__()
+        self.lstm = nn.LSTM(input_size=4 + 2, hidden_size=hidden,
+                            num_layers=layers, batch_first=True)
+        self.head = nn.Linear(hidden, 4)
+
+    def forward(self, s, a, targets=None):
+        x = torch.cat([s, a], dim=-1)          
+        x, _ = self.lstm(x)                   
+        pred = self.head(x)                  
+        loss = F.mse_loss(pred, targets) if targets is not None else None
+        return pred, loss
+
+    
 @torch.no_grad()
 def rollout(model, s_ctx, a_all, H, stats):
     s_mean, s_std, a_std, d_mean, d_std = [t.to(s_ctx.device) for t in stats]
     model.eval()
     K = s_ctx.size(1)
-    s_win = s_ctx                                            # raw units
+    s_win = s_ctx                                            
     preds = []
     for i in range(H):
         a_win = a_all[:, i:i + K]
         pred, _ = model((s_win - s_mean) / s_std, a_win / a_std)
-        nxt = s_win[:, -1] + pred[:, -1] * d_std + d_mean    # undo delta normalization
+        nxt = s_win[:, -1] + pred[:, -1] * d_std + d_mean    
         preds.append(nxt)
         s_win = torch.cat([s_win[:, 1:], nxt[:, None]], dim=1)
     return torch.stack(preds, dim=1)
@@ -152,7 +148,7 @@ def rollout(model, s_ctx, a_all, H, stats):
 max_lr = 6e-4
 min_lr = max_lr/10
 warmup_steps = 10
-max_steps = 10000
+max_steps = 5000
 def get_lr(step):
     if step <  warmup_steps:
         return max_lr * step / warmup_steps
@@ -163,7 +159,7 @@ def get_lr(step):
 model = GPT(Config())
 model.to(device)
 model = torch.compile(model)
-train_loader = train_loader1(200,2,8)
+train_loader = train_loader1(200,2,16)
 
 
 optimizer = torch.optim.AdamW(model.parameters(),lr = 3e-4,betas=(0.9,0.95),eps=1e-8)
@@ -188,7 +184,7 @@ for step in range(max_steps):
     
 
 state, action, m, c = simulate(n_traj=200, seed=123)
-K, H, t0 = 8, 32, 50
+K, H, t0 = 16, 32, 50
 
 s_ctx = state[:, t0:t0 + K]
 a_all = action[:, t0:t0 + K + H - 1]
@@ -245,5 +241,5 @@ for row, idx in enumerate([i, j]):
     ax.legend()
 
 plt.tight_layout()
-plt.savefig('rollout.png', dpi=150)
+plt.savefig('16_5000_trans2.png', dpi=150)
 plt.show()
